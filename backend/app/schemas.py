@@ -62,9 +62,29 @@ class BidView(BaseModel):
     wallet_id: int
     wallet_name: str
     accept_seq: int
+    accept_second: datetime | None = None
     status: str
     is_mine: bool
     max_price: int | None = None  # 仅本人可见
+
+
+class DeadlineExtensionView(BaseModel):
+    """可回放的延期台账：第几秒、因何、把截止从何时顺延到何时。"""
+
+    id: int
+    bid_id: int
+    trigger: str
+    accept_second: datetime
+    accept_rel_second: int
+    from_deadline: datetime
+    to_deadline: datetime
+    from_rel_second: int
+    to_rel_second: int
+    public_price_before: int | None = None
+    public_price_after: int | None = None
+    old_generation: int
+    new_generation: int
+    reason: str
 
 
 class ItemOut(BaseModel):
@@ -74,6 +94,15 @@ class ItemOut(BaseModel):
     start_price: int
     increment: int
     deadline: datetime
+    original_deadline: datetime
+    opened_at: datetime
+    original_deadline_rel_second: int
+    deadline_rel_second: int
+    now_virtual: datetime
+    now_rel_second: int
+    seconds_to_deadline: int
+    extension_count: int
+    schedule_generation: int
     status: str
     version: int
     leading_price: int | None
@@ -85,6 +114,7 @@ class ItemOut(BaseModel):
     sale_price: int | None = None
     settled_at: datetime | None = None
     bids: list[BidView] = Field(default_factory=list)
+    extensions: list[DeadlineExtensionView] = Field(default_factory=list)
 
 
 # ---------------- 委托 ----------------
@@ -115,6 +145,7 @@ class BidOut(BaseModel):
     wallet_id: int
     max_price: int
     accept_seq: int
+    accept_second: datetime | None = None
     status: str
     frozen_amount: int
     version: int

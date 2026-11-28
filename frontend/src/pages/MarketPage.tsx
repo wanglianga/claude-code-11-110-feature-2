@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
+import Countdown from "../components/Countdown";
 import type { ItemInfo } from "../types";
 
 const STATUS_TEXT: Record<string, string> = {
@@ -38,7 +39,12 @@ export default function MarketPage() {
             <p className="muted">{item.description}</p>
             <dl className="kv">
               <div><dt>起价 / 增幅</dt><dd>{item.start_price} / {item.increment}</dd></div>
-              <div><dt>截止（虚拟时间）</dt><dd>{new Date(item.deadline).toLocaleString("zh-CN", { hour12: false })}</dd></div>
+              <div><dt>截止（虚拟时间）</dt><dd>{new Date(item.deadline).toLocaleString("zh-CN", { hour12: false })}
+                {item.extension_count > 0 && <span className="badge badge-settling" style={{ marginLeft: 6 }}>延期{item.extension_count}次</span>}
+              </dd></div>
+              <div><dt>倒计时（仅提示）</dt><dd>
+                <Countdown seconds={item.seconds_to_deadline} syncKey={item.now_virtual} status={item.status} />
+              </dd></div>
               <div><dt>当前领先价</dt><dd><strong>{item.leading_price ?? "—"}</strong></dd></div>
               <div><dt>领先人</dt><dd>{item.leader_name ?? "—"}（{item.active_bid_count} 份有效委托）</dd></div>
               {item.status === "SETTLED" && (

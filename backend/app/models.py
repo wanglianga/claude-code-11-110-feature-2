@@ -66,8 +66,20 @@ class AuctionItem(Base):
     description: Mapped[str] = mapped_column(String(512), default="")
     start_price: Mapped[int] = mapped_column(BigInteger, nullable=False)
     increment: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # 模拟时钟截止时间（虚拟时间）
+    # 模拟时钟截止时间（虚拟时间，整数秒）；临近结束的有效改价会把截止顺延
     deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # 上拍时刻（虚拟整数秒），用于把「第 28/32/37 秒」这类回放叙述对齐到同一基准
+    opened_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # 初始截止（建品/主持台改截止时写入），用于回放「原定第 N 秒结束」
+    original_deadline: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # 截止任务代次：每次截止变化 +1；旧代次任务到达时据此作废
+    schedule_gen: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # 自动延期次数（便于行情展示与核对）
+    extension_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # OPEN -> SETTLED / UNSOLD
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN")
     # 与 bids.item_id 形成环，DDL 用 ALTER 后置建立，避免建/删表循环依赖
@@ -99,6 +111,10 @@ class Bid(Base):
     max_price: Mapped[int] = mapped_column(BigInteger, nullable=False)
     # 全局接受序号：提价保留原序号；撤后重报取新序号
     accept_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    # 原接受时刻（整数秒）：提价不变，用于重启后回放最初的受理秒
+    accept_second: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # ACTIVE：有效委托（参与冻结/排序）；WITHDRAWN：截止前撤回；OUTBID 仅作历史占位
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE")
     frozen_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -172,6 +188,64 @@ class SettlementAttempt(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     note: Mapped[str] = mapped_column(String(255), default="")
+
+
+class DeadlineExtension(Base):
+    """延期台账：一条可回放的「因何、在第几秒、把截止从何时顺延到何时」。
+
+    重启后凭本表恢复原接受时刻与延期原因，不依赖内存状态。
+    """
+
+    __tablename__ = "deadline_extensions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(
+        ForeignKey("auction_items.id"), nullable=False, index=True
+    )
+    bid_id: Mapped[int] = mapped_column(ForeignKey("bids.id"), nullable=False, index=True)
+    # PLACE（首次受理改变公开价）/ RAISE（提价改变公开价）
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False)
+    # 触发延期的这次受理所在整数秒
+    accept_second: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    from_deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    to_deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    public_price_before: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    public_price_after: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    old_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    new_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DeadlineTask(Base):
+    """截止任务队列（持久化）：按截止维护，旧代次任务被替换/废弃。
+
+    队列开销需与「每秒全扫」对比：建队 N 次插入、每秒一次查队首、
+    延期时一次作废旧任务 + 一次插入新任务，均如实计入 README 成本说明。
+    """
+
+    __tablename__ = "deadline_tasks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(
+        ForeignKey("auction_items.id"), nullable=False, index=True
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # PENDING -> DONE / SUPERSEDED
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="PENDING")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        UniqueConstraint("item_id", "generation", name="uq_deadline_task_item_gen"),
+        Index("ix_deadline_task_due", "status", "due_at"),
+        CheckConstraint(
+            "status IN ('PENDING','DONE','SUPERSEDED')", name="ck_deadline_task_status"
+        ),
+    )
 
 
 class CrashPoint(Base):

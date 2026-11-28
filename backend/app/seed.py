@@ -38,23 +38,33 @@ def seed_all(db: Session) -> None:
                 is_host=is_host,
             )
         )
+    deadline1 = now_v + timedelta(minutes=10)
     db.add(
         AuctionItem(
             title="社团纪念徽章（示例）",
             description="虚构拍品，仅用于模拟竞拍演示",
             start_price=100,
             increment=10,
-            deadline=now_v + timedelta(minutes=10),
+            deadline=deadline1,
+            opened_at=now_v,
+            original_deadline=deadline1,
+            schedule_gen=1,
+            extension_count=0,
             status="OPEN",
         )
     )
+    deadline2 = now_v + timedelta(hours=1)
     db.add(
         AuctionItem(
             title="周年演出前排席位（示例）",
             description="虚构拍品，仅用于模拟竞拍演示",
             start_price=200,
             increment=20,
-            deadline=now_v + timedelta(hours=1),
+            deadline=deadline2,
+            opened_at=now_v,
+            original_deadline=deadline2,
+            schedule_gen=1,
+            extension_count=0,
             status="OPEN",
         )
     )

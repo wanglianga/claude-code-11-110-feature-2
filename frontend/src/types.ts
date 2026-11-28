@@ -18,9 +18,27 @@ export interface BidView {
   wallet_id: number;
   wallet_name: string;
   accept_seq: number;
+  accept_second: string | null;
   status: string;
   is_mine: boolean;
   max_price: number | null; // 仅本人可见
+}
+
+export interface DeadlineExtensionInfo {
+  id: number;
+  bid_id: number;
+  trigger: string; // PLACE / RAISE
+  accept_second: string;
+  accept_rel_second: number;
+  from_deadline: string;
+  to_deadline: string;
+  from_rel_second: number;
+  to_rel_second: number;
+  public_price_before: number | null;
+  public_price_after: number | null;
+  old_generation: number;
+  new_generation: number;
+  reason: string;
 }
 
 export interface ItemInfo {
@@ -30,6 +48,15 @@ export interface ItemInfo {
   start_price: number;
   increment: number;
   deadline: string;
+  original_deadline: string;
+  opened_at: string;
+  original_deadline_rel_second: number;
+  deadline_rel_second: number;
+  now_virtual: string;
+  now_rel_second: number;
+  seconds_to_deadline: number;
+  extension_count: number;
+  schedule_generation: number;
   status: string;
   version: number;
   leading_price: number | null;
@@ -41,6 +68,7 @@ export interface ItemInfo {
   sale_price: number | null;
   settled_at: string | null;
   bids: BidView[];
+  extensions: DeadlineExtensionInfo[];
 }
 
 export interface BidInfo {
@@ -49,6 +77,7 @@ export interface BidInfo {
   wallet_id: number;
   max_price: number;
   accept_seq: number;
+  accept_second: string | null;
   status: string;
   frozen_amount: number;
   version: number;

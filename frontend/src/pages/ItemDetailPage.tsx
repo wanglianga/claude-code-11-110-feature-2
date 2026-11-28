@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { api, ApiError } from "../api";
 import { useAuth } from "../auth";
+import Countdown from "../components/Countdown";
 import type { BidInfo, ItemInfo } from "../types";
 
 const BID_STATUS: Record<string, string> = {
@@ -81,11 +82,22 @@ export default function ItemDetailPage() {
         <p className="muted">{item.description}</p>
         <dl className="kv">
           <div><dt>起价 / 固定增幅</dt><dd>{item.start_price} / {item.increment}</dd></div>
-          <div><dt>截止（虚拟时间）</dt><dd>{new Date(item.deadline).toLocaleString("zh-CN", { hour12: false })}</dd></div>
+          <div><dt>原定截止（第 N 秒）</dt><dd>{new Date(item.original_deadline).toLocaleString("zh-CN", { hour12: false })}（第 {item.original_deadline_rel_second} 秒）</dd></div>
+          <div><dt>当前截止（第 N 秒）</dt><dd>
+            {new Date(item.deadline).toLocaleString("zh-CN", { hour12: false })}（第 {item.deadline_rel_second} 秒）
+            {item.extension_count > 0 && <span className="badge badge-settling" style={{ marginLeft: 8 }}>已自动延期 {item.extension_count} 次</span>}
+          </dd></div>
+          <div><dt>倒计时（仅提示）</dt><dd>
+            <Countdown seconds={item.seconds_to_deadline} syncKey={item.now_virtual} status={item.status} />
+          </dd></div>
           <div><dt>领先价（一人为起价；多人为 min(最高限价, 次高限价+增幅)）</dt><dd><strong className="lead-price">{item.leading_price ?? "—"}</strong></dd></div>
           <div><dt>领先人</dt><dd>{item.leader_name ?? "—"}</dd></div>
           {item.sale_price != null && <div><dt>成交价 / 得主</dt><dd>{item.sale_price} · {item.winner_name}</dd></div>}
         </dl>
+        <p className="hint">
+          临近结束（距截止 ≤5 秒）时，只有「改变公开价」的有效委托（新受理或提价）才把截止顺延到受理秒+5；
+          不改价、余额不足、重复或拒绝的报价都不延期。页面倒计时只作提示，服务端按整数秒模拟时钟裁决。
+        </p>
 
         {message && <div className={message.ok ? "notice" : "error"}>{message.text}</div>}
 
@@ -136,6 +148,34 @@ export default function ItemDetailPage() {
         </table>
         <p className="hint">主持人与其他竞拍人都无法看到尚未用到的限价；只有本人能看到自己的限价。</p>
         {user?.is_host && <p className="hint">主持台账号同样看不到他人限价（服务端投影层强制）。</p>}
+      </section>
+
+      <section className="card">
+        <h3>自动延时结拍回放（截止顺延台账）</h3>
+        <table className="table">
+          <thead>
+            <tr><th>第几秒</th><th>触发</th><th>公开价变化</th><th>截止 从 → 到</th><th>代次</th><th>原因</th></tr>
+          </thead>
+          <tbody>
+            {item.extensions.map((e) => (
+              <tr key={e.id}>
+                <td>{e.accept_rel_second}s</td>
+                <td>{e.trigger === "RAISE" ? "提价" : "新受理"}</td>
+                <td>{e.public_price_before ?? "—"} → {e.public_price_after ?? "—"}</td>
+                <td>{e.from_rel_second}s → {e.to_rel_second}s</td>
+                <td>{e.old_generation}→{e.new_generation}</td>
+                <td className="muted">{e.reason}</td>
+              </tr>
+            ))}
+            {item.extensions.length === 0 && (
+              <tr><td colSpan={6} className="muted">暂无延期（未在临近结束时发生改变公开价的有效委托）</td></tr>
+            )}
+          </tbody>
+        </table>
+        <p className="hint">
+          旧截止的任务即使到达也不会关单：延期时作废旧任务、换新代次，只有当前代次且确实到期的任务才结算。
+          原定第 {item.original_deadline_rel_second} 秒结束的拍品，每次临近改价把截止顺延到「受理秒+5」。
+        </p>
       </section>
     </div>
   );

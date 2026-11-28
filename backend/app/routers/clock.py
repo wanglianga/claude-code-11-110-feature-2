@@ -22,9 +22,9 @@ def advance(payload: ClockAdvanceIn, _: CurrentUser = Depends(require_host),
     def _work(session: Session):
         return clock_svc.advance(session, payload.seconds)
 
-    now_v = services.run_transaction(db, _work)
-    # 时钟越过截止点：先结算
-    services.settle_due_items(db)
+    services.run_transaction(db, _work)
+    # 时钟跳变（如 20→40）：补结真实已到期的任务，但不再送回应窗（截止不回溯移动）
+    services.process_due_tasks(db)
     snap = clock_svc.snapshot(db)
     return ClockOut(now_virtual=snap[0], paused=snap[1], rate=snap[2])
 

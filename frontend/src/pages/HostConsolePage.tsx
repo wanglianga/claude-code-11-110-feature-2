@@ -73,13 +73,16 @@ export default function HostConsolePage() {
         <h3>拍品总览（主持人同样看不到他人限价）</h3>
         <table className="table">
           <thead>
-            <tr><th>ID</th><th>标题</th><th>起价/增幅</th><th>截止(虚拟)</th><th>状态</th><th>版本</th><th>领先价</th><th>成交</th></tr>
+            <tr><th>ID</th><th>标题</th><th>起价/增幅</th><th>截止(虚拟)</th><th>延期</th><th>状态</th><th>版本</th><th>领先价</th><th>成交</th></tr>
           </thead>
           <tbody>
             {items.map((i) => (
               <tr key={i.id}>
                 <td>{i.id}</td><td>{i.title}</td><td>{i.start_price}/{i.increment}</td>
-                <td>{new Date(i.deadline).toLocaleString("zh-CN", { hour12: false })}</td>
+                <td>{new Date(i.deadline).toLocaleString("zh-CN", { hour12: false })}
+                  <div className="hint">原定第 {i.original_deadline_rel_second}s → 现第 {i.deadline_rel_second}s</div>
+                </td>
+                <td>{i.extension_count > 0 ? `${i.extension_count} 次 · 代次 ${i.schedule_generation}` : "—"}</td>
                 <td>{i.status}</td><td>v{i.version}</td><td>{i.leading_price ?? "—"}</td>
                 <td>{i.sale_price != null ? `${i.sale_price} → ${i.winner_name}` : "—"}</td>
               </tr>

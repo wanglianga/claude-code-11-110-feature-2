@@ -21,6 +21,8 @@ services:
       AUCTION_DATABASE_URL: postgresql+psycopg2://ccdev:ccdev@db:5432/auction_dev
       AUCTION_JWT_SECRET: change-me-in-compose-env
       AUCTION_DEBUG: "false"
+      AUCTION_SWEEP_INTERVAL_MS: "250"
+      AUCTION_EXTENSION_WINDOW_SECONDS: "5"
     depends_on:
       db:
         condition: service_healthy

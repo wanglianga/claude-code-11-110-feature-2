@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -28,6 +27,7 @@ settings = get_settings()
 
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
+    _apply_migrations()
     # 接受序号全局序列
     with engine.begin() as conn:
         conn.execute(text("CREATE SEQUENCE IF NOT EXISTS accept_seq_seq START 1"))
@@ -36,22 +36,42 @@ def init_db() -> None:
         clock_svc.init_clock(db)
         db.commit()
         seed_all(db)
+        # 重启后对齐持久记录：补建截止任务、续做中断结算
+        services.reconcile_deadlines(db)
     finally:
         db.close()
+
+
+def _apply_migrations() -> None:
+    """增量列迁移：兼容既有库（create_all 不会给旧表补列）。"""
+    stmts = [
+        "ALTER TABLE auction_items ADD COLUMN IF NOT EXISTS opened_at TIMESTAMPTZ",
+        "ALTER TABLE auction_items ADD COLUMN IF NOT EXISTS original_deadline TIMESTAMPTZ",
+        "ALTER TABLE auction_items ADD COLUMN IF NOT EXISTS schedule_gen INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE auction_items ADD COLUMN IF NOT EXISTS extension_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE bids ADD COLUMN IF NOT EXISTS accept_second TIMESTAMPTZ",
+        # 老数据回填：把现有截止视为原定截止、上拍时刻取建品时刻
+        "UPDATE auction_items SET original_deadline = deadline WHERE original_deadline IS NULL",
+        "UPDATE auction_items SET opened_at = date_trunc('second', created_at) WHERE opened_at IS NULL",
+        "UPDATE bids SET accept_second = date_trunc('second', created_at) WHERE accept_second IS NULL",
+    ]
+    with engine.begin() as conn:
+        for stmt in stmts:
+            conn.execute(text(stmt))
 
 
 _stop_sweep = threading.Event()
 
 
 def _sweep_loop() -> None:
-    """后台结算器：虚拟时钟到截止先结算，之后委托接口自然拒绝新报。"""
+    """截止任务队列处理器：只查队首到期任务，到点补结；不逐品扫描未结拍品。"""
     while not _stop_sweep.wait(settings.sweep_interval_ms / 1000):
         db = SessionLocal()
         try:
-            services.settle_due_items(db)
-        except Exception:  # noqa: BLE001 — 扫描线程不能因单次异常退出
+            services.process_due_tasks(db)
+        except Exception:  # noqa: BLE001 — 队列线程不能因单次异常退出
             db.rollback()
-            logger.exception("结算扫描异常，将在下轮重试")
+            logger.exception("截止任务处理异常，将在下轮重试")
         finally:
             db.close()
 

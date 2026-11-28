@@ -13,6 +13,8 @@ router = APIRouter(prefix="/api/bids", tags=["bids"])
 def place_bid(payload: BidPlaceIn, user: CurrentUser = Depends(get_current_user),
               db: Session = Depends(get_db)) -> dict:
     data = payload.model_dump()
+    # 同秒裁决：已到期先结算，再由业务层按「已结束」拒绝新报
+    services.ensure_item_settled_if_due(db, payload.item_id)
 
     def _work(session: Session):
         body = services.place_bid(
@@ -35,6 +37,11 @@ def place_bid(payload: BidPlaceIn, user: CurrentUser = Depends(get_current_user)
 def raise_bid(payload: BidRaiseIn, user: CurrentUser = Depends(get_current_user),
               db: Session = Depends(get_db)) -> dict:
     data = payload.model_dump()
+    from ..models import Bid
+
+    bid_row = db.get(Bid, payload.bid_id)
+    if bid_row is not None:
+        services.ensure_item_settled_if_due(db, bid_row.item_id)
 
     def _work(session: Session):
         body = services.raise_bid(
@@ -56,6 +63,11 @@ def raise_bid(payload: BidRaiseIn, user: CurrentUser = Depends(get_current_user)
 def withdraw_bid(payload: BidWithdrawIn, user: CurrentUser = Depends(get_current_user),
                  db: Session = Depends(get_db)) -> dict:
     data = payload.model_dump()
+    from ..models import Bid
+
+    bid_row = db.get(Bid, payload.bid_id)
+    if bid_row is not None:
+        services.ensure_item_settled_if_due(db, bid_row.item_id)
 
     def _work(session: Session):
         body = services.withdraw_bid(

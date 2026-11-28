@@ -23,9 +23,12 @@ from .models import (
     AuctionItem,
     Bid,
     CrashPoint,
+    DeadlineExtension,
+    DeadlineTask,
     IdempotencyRecord,
     SettlementAttempt,
     Wallet,
+    utcnow,
 )
 from .pricing import RankedBid, leading_price, rank_bids
 
@@ -33,6 +36,27 @@ logger = logging.getLogger("auction")
 
 # 事务可重试的 PostgreSQL 状态码
 RETRYABLE_SQLSTATES = {"55P03", "40001", "40P01"}  # lock_timeout / serialization / deadlock
+
+# 截止队列运行指标（供 README 成本核对与 /api/debug 观察；不是业务状态）
+_METRICS = {
+    "ticks": 0,             # 调度器轮询次数（每轮一次「查队首」）
+    "head_checks": 0,       # 查队首次数，与 ticks 同步
+    "task_inserts": 0,      # 建队/延期插入任务次数
+    "task_superseded": 0,   # 因延期被替换的旧任务数
+    "tasks_processed": 0,   # 真正取出并裁决的到期任务数
+    "stale_skipped": 0,     # 到达但代次过期而未关单的旧任务数
+    "extensions": 0,        # 自动延期发生次数
+    "reconcile_created": 0,  # 启动恢复补建的任务数
+}
+
+
+def reset_metrics() -> None:
+    for key in _METRICS:
+        _METRICS[key] = 0
+
+
+def get_metrics() -> dict:
+    return dict(_METRICS)
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -94,6 +118,114 @@ def _assert_open_and_in_time(db: Session, item: AuctionItem) -> datetime:
     if now_v >= item.deadline:
         raise DomainError(409, "已过截止时间，委托被拒绝（系统先行结算）")
     return now_v
+
+
+# ---------------------------------------------------------------- 截止任务队列
+def _enqueue_deadline(db: Session, item: AuctionItem) -> DeadlineTask:
+    """为拍品当前截止插入一条新代次任务；同代次幂等。"""
+    task = (
+        db.query(DeadlineTask)
+        .filter(
+            DeadlineTask.item_id == item.id,
+            DeadlineTask.generation == item.schedule_gen,
+        )
+        .one_or_none()
+    )
+    if task is None:
+        task = DeadlineTask(
+            item_id=item.id,
+            generation=item.schedule_gen,
+            due_at=item.deadline,
+            status="PENDING",
+        )
+        db.add(task)
+        db.flush()
+        _METRICS["task_inserts"] += 1
+    return task
+
+
+def _supersede_pending_tasks(db: Session, item_id: int) -> int:
+    """把该拍品所有未处理的旧代次任务置 SUPERSEDED（延期时替换旧任务）。"""
+    count = (
+        db.query(DeadlineTask)
+        .filter(DeadlineTask.item_id == item_id, DeadlineTask.status == "PENDING")
+        .update({DeadlineTask.status: "SUPERSEDED", DeadlineTask.processed_at: utcnow()})
+    )
+    _METRICS["task_superseded"] += int(count or 0)
+    return int(count or 0)
+
+
+def _reschedule_item_deadline(db: Session, item: AuctionItem) -> DeadlineTask:
+    """截止变化：作废旧任务、代次 +1、插入新任务。"""
+    _supersede_pending_tasks(db, item.id)
+    item.schedule_gen += 1
+    db.flush()
+    return _enqueue_deadline(db, item)
+
+
+def _public_price(db: Session, item: AuctionItem) -> int | None:
+    """当前公开领先价（含刚 flush 的最新 ACTIVE 委托）。"""
+    bids = (
+        db.query(Bid)
+        .filter(Bid.item_id == item.id, Bid.status == "ACTIVE")
+        .all()
+    )
+    ranked = [RankedBid(b.id, b.wallet_id, b.max_price, b.accept_seq) for b in bids]
+    return leading_price(item.start_price, item.increment, ranked)
+
+
+def _maybe_extend(db: Session, item: AuctionItem, *, bid: Bid, trigger: str,
+                  price_before: int | None, accept_second: datetime) -> bool:
+    """临近结束、改变公开价的有效受理 -> 延期到 accept_second+窗口。
+
+    必须在拍品行锁内调用；只记录延期台账并移动截止，不结算。
+    """
+    settings = get_settings()
+    if not settings.extension_enabled:
+        return False
+    window = int(settings.extension_window_seconds)
+    if accept_second >= item.deadline:
+        return False  # 服务端裁决：已过截止，不延期（由调用方已拒绝）
+    if (item.deadline - accept_second).total_seconds() > window:
+        return False  # 距截止超过窗口，不延期
+    price_after = _public_price(db, item)
+    if price_after is None or price_after == price_before:
+        return False  # 未改变公开价，不延期
+
+    from_deadline = item.deadline
+    to_deadline = accept_second + timedelta(seconds=window)
+    if to_deadline <= from_deadline:
+        return False
+    old_gen = item.schedule_gen
+    ext = DeadlineExtension(
+        item_id=item.id,
+        bid_id=bid.id,
+        trigger=trigger,
+        accept_second=accept_second,
+        from_deadline=from_deadline,
+        to_deadline=to_deadline,
+        public_price_before=price_before,
+        public_price_after=price_after,
+        old_generation=old_gen,
+        new_generation=old_gen + 1,
+        reason=(
+            f"第{_rel_second(item, accept_second)}秒有效{ '提价' if trigger == 'RAISE' else '受理'} "
+            f"改变公开价 {price_before}→{price_after}，距截止≤{window}秒，顺延至{_rel_second(item, to_deadline)}秒"
+        ),
+    )
+    db.add(ext)
+    item.deadline = to_deadline
+    item.extension_count += 1
+    item.version += 1
+    db.flush()
+    _reschedule_item_deadline(db, item)
+    _METRICS["extensions"] += 1
+    return True
+
+
+def _rel_second(item: AuctionItem, when: datetime) -> int:
+    base = item.opened_at or item.original_deadline or item.deadline
+    return int(round((when - base).total_seconds()))
 
 
 # ---------------------------------------------------------------- 幂等运行器
@@ -206,7 +338,7 @@ def pause_hook(name: str) -> None:
 def place_bid(db: Session, wallet_id: int, item_id: int, max_price: int,
               expected_item_version: int | None, idem_key: str) -> dict:
     item = _lock_item(db, item_id)  # 锁序 1：拍品
-    _assert_open_and_in_time(db, item)
+    now_v = _assert_open_and_in_time(db, item)
     if expected_item_version is not None and expected_item_version != item.version:
         raise DomainError(409, "拍品资料已更新，请刷新页面后再提交（旧页提交被拒）")
     if max_price < item.start_price:
@@ -229,18 +361,23 @@ def place_bid(db: Session, wallet_id: int, item_id: int, max_price: int,
             f"可用积分不足：需要冻结 {max_price}，当前可用 {available}（跨品总冻结不得超过钱包）",
         )
 
+    price_before = _public_price(db, item)
     seq = _next_accept_seq(db)
     bid = Bid(
         item_id=item_id,
         wallet_id=wallet_id,
         max_price=max_price,
         accept_seq=seq,
+        accept_second=now_v,
         status="ACTIVE",
         frozen_amount=max_price,
         idem_key=idem_key,
     )
     db.add(bid)
     db.flush()
+    # 临近截止且改变公开价 -> 自动延期（同事务内移动截止并替换旧任务）
+    _maybe_extend(db, item, bid=bid, trigger="PLACE",
+                  price_before=price_before, accept_second=now_v)
     pause_hook("bid_before_commit")
     crash_hook(db, "bid_before_commit")
     return _bid_dict(bid)
@@ -267,7 +404,7 @@ def raise_bid(db: Session, wallet_id: int, bid_id: int, new_max_price: int,
         raise DomainError(409, "委托已变更，请刷新页面后再提交（旧页提交被拒）")
     if old.status != "ACTIVE":
         raise DomainError(409, f"委托当前状态 {old.status}，不可提价")
-    _assert_open_and_in_time(db, item)
+    now_v = _assert_open_and_in_time(db, item)
     if new_max_price <= old.max_price:
         raise DomainError(422, f"提价必须高于原限价 {old.max_price}")
 
@@ -281,11 +418,14 @@ def raise_bid(db: Session, wallet_id: int, bid_id: int, new_max_price: int,
             f"可用积分不足：追加冻结需 {delta}，当前可用 {available}",
         )
 
+    price_before = _public_price(db, item)
     old.max_price = new_max_price
     old.frozen_amount = new_max_price
     old.version += 1
-    # 接受序号保持不变（提价保留接受序号）
+    # 接受序号保持不变（提价保留接受序号）；accept_second 也保留最初受理秒
     db.flush()
+    _maybe_extend(db, item, bid=old, trigger="RAISE",
+                  price_before=price_before, accept_second=now_v)
     return _bid_dict(old)
 
 
@@ -307,17 +447,23 @@ def withdraw_bid(db: Session, wallet_id: int, bid_id: int,
 # ---------------------------------------------------------------- 拍品
 def create_item(db: Session, payload: dict) -> dict:
     now_v = clock_svc.now(db)
+    deadline = now_v + timedelta(seconds=payload["duration_seconds"])
     item = AuctionItem(
         title=payload["title"],
         description=payload.get("description", ""),
         start_price=payload["start_price"],
         increment=payload["increment"],
-        deadline=now_v + timedelta(seconds=payload["duration_seconds"]),
+        deadline=deadline,
+        opened_at=now_v,
+        original_deadline=deadline,
+        schedule_gen=1,
+        extension_count=0,
         status="OPEN",
         version=1,
     )
     db.add(item)
     db.flush()
+    _enqueue_deadline(db, item)
     return item_dict(db, item, viewer_wallet_id=None)
 
 
@@ -337,29 +483,162 @@ def update_item(db: Session, item_id: int, payload: dict) -> dict:
         )
         if active_count > 0:
             raise DomainError(409, "已有有效委托时不可调整起价/增幅/截止")
+    deadline_changed = False
     for field in ("title", "description", "start_price", "increment", "deadline"):
         value = payload.get(field)
         if value is not None:
+            if field == "deadline" and value != item.deadline:
+                item.original_deadline = value
+                deadline_changed = True
             setattr(item, field, value)
     item.version += 1
     db.flush()
+    # 主持台改了截止：替换旧任务（新代次），保证旧到点任务不会误关单
+    if deadline_changed:
+        _reschedule_item_deadline(db, item)
     return item_dict(db, item, viewer_wallet_id=None)
 
 
 # ---------------------------------------------------------------- 结算（可恢复两阶段）
-def settle_due_items(db: Session) -> list[dict]:
-    """扫描所有到期拍品：先结算再拒新报的服务端保证。"""
+def _finish_task(db: Session, task_id: int, status: str) -> None:
+    def _work(session: Session):
+        task = (
+            session.query(DeadlineTask)
+            .filter(DeadlineTask.id == task_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if task is not None and task.status == "PENDING":
+            task.status = status
+            task.processed_at = utcnow()
+        return None
+
+    run_transaction(db, _work)
+
+
+def ensure_item_settled_if_due(db: Session, item_id: int) -> None:
+    """同秒裁决：已到期先结算，再让调用方拒新报。
+
+    路由在受理/撤回前调用；结算走两阶段台账，天然幂等，重复调用无副作用。
+    """
+    item = db.get(AuctionItem, item_id)
+    if item is None or item.status in ("SETTLED", "UNSOLD"):
+        return
     now_v = clock_svc.now(db)
+    if item.status == "SETTLING" or (item.status == "OPEN" and now_v >= item.deadline):
+        settle_item(db, item_id)
+
+
+def process_due_tasks(db: Session, limit: int = 500) -> list[dict]:
+    """截止任务队列处理器：每轮只「查队首」，取出到期任务逐个裁决。
+
+    - 代次过期（延期/改截止后旧任务到达）-> 置 SUPERSEDED，绝不关单；
+    - 代次匹配且确实到期 -> 调两阶段结算，完成后置 DONE；
+    - 已结算/已流拍 -> 置 DONE（幂等）。
+    每轮开销是一次「查队首」；延期另计一次作废 + 一次插入（见 README 成本核对）。
+    """
+    now_v = clock_svc.now(db)
+    _METRICS["ticks"] += 1
+    _METRICS["head_checks"] += 1
     due = (
-        db.query(AuctionItem)
-        .filter(AuctionItem.status.in_(["OPEN", "SETTLING"]), AuctionItem.deadline <= now_v)
-        .order_by(AuctionItem.id)
+        db.query(DeadlineTask)
+        .filter(DeadlineTask.status == "PENDING", DeadlineTask.due_at <= now_v)
+        .order_by(DeadlineTask.due_at, DeadlineTask.id)
+        .limit(limit)
         .all()
     )
-    results = []
-    for item in due:
-        results.append(settle_item(db, item.id))
-    return [r for r in results if r is not None]
+    pending = [(t.id, t.item_id, t.generation) for t in due]
+    db.commit()  # 结束只读快照，后续结算各自独立事务
+
+    results: list[dict] = []
+    for task_id, item_id, gen in pending:
+        item = db.get(AuctionItem, item_id)
+        if item is None:
+            _finish_task(db, task_id, "SUPERSEDED")
+            continue
+        if item.status in ("SETTLED", "UNSOLD"):
+            _finish_task(db, task_id, "DONE")
+            continue
+        # 旧代次任务：延期或改截止后到达，只作废，不关单
+        if item.schedule_gen != gen or item.deadline > clock_svc.now(db):
+            _finish_task(db, task_id, "SUPERSEDED")
+            _METRICS["stale_skipped"] += 1
+            continue
+        view = settle_item(db, item_id)
+        _finish_task(db, task_id, "DONE")
+        _METRICS["tasks_processed"] += 1
+        if view is not None:
+            results.append(view)
+    return results
+
+
+def settle_due_items(db: Session) -> list[dict]:
+    """兼容入口：处理所有到期的截止任务（重试队列 + 结论）。"""
+    return process_due_tasks(db)
+
+
+def reconcile_deadlines(db: Session) -> dict:
+    """启动/恢复时对齐持久记录：补建缺失任务、作废旧代次、续做中断结算。"""
+    created = 0
+    now_v = clock_svc.now(db)
+
+    def _work(session: Session):
+        nonlocal created
+        items = session.query(AuctionItem).with_for_update().all()
+        for item in items:
+            if item.status not in ("OPEN", "SETTLING"):
+                continue
+            dirty = False
+            if item.opened_at is None:
+                item.opened_at = clock_svc.floor_second(item.created_at)
+                dirty = True
+            if item.original_deadline is None:
+                item.original_deadline = item.deadline
+                dirty = True
+            if dirty:
+                session.flush()
+            # 作废非当前代次的待处理任务
+            session.query(DeadlineTask).filter(
+                DeadlineTask.item_id == item.id,
+                DeadlineTask.status == "PENDING",
+                DeadlineTask.generation != item.schedule_gen,
+            ).update(
+                {DeadlineTask.status: "SUPERSEDED", DeadlineTask.processed_at: utcnow()},
+                synchronize_session=False,
+            )
+            # 当前代次若无待处理任务则补建（崩溃/迁移后自愈）
+            exists = (
+                session.query(DeadlineTask.id)
+                .filter(
+                    DeadlineTask.item_id == item.id,
+                    DeadlineTask.generation == item.schedule_gen,
+                    DeadlineTask.status == "PENDING",
+                )
+                .first()
+            )
+            if exists is None:
+                session.add(
+                    DeadlineTask(
+                        item_id=item.id,
+                        generation=item.schedule_gen,
+                        due_at=item.deadline,
+                        status="PENDING",
+                    )
+                )
+                created += 1
+        return None
+
+    run_transaction(db, _work)
+    _METRICS["reconcile_created"] += created
+    # 续做中断的结算（SETTLING 台账重入）
+    settling = (
+        db.query(AuctionItem)
+        .filter(AuctionItem.status == "SETTLING")
+        .all()
+    )
+    for item in settling:
+        settle_item(db, item.id)
+    return {"reconcile_created": created, "now": now_v.isoformat()}
 
 
 def settle_item(db: Session, item_id: int) -> dict | None:
@@ -502,6 +781,12 @@ def _try_finalize(db: Session, item_id: int) -> dict | None:
 
 
 def _settlement_view(db: Session, item: AuctionItem, attempt: SettlementAttempt) -> dict:
+    exts = (
+        db.query(DeadlineExtension)
+        .filter(DeadlineExtension.item_id == item.id)
+        .order_by(DeadlineExtension.id)
+        .all()
+    )
     view = {
         "item_id": item.id,
         "item_title": item.title,
@@ -512,6 +797,12 @@ def _settlement_view(db: Session, item: AuctionItem, attempt: SettlementAttempt)
         "winner_wallet_id": None,
         "wallet_name": None,
         "filled_at": item.settled_at.isoformat() if item.settled_at else None,
+        "original_deadline": (
+            item.original_deadline.isoformat() if item.original_deadline else None
+        ),
+        "final_deadline": item.deadline.isoformat(),
+        "extension_count": item.extension_count,
+        "extensions": [_extension_dict(e, item) for e in exts],
     }
     if item.winner_bid_id is not None:
         winner = db.get(Bid, item.winner_bid_id)
@@ -529,11 +820,31 @@ def _bid_dict(bid: Bid) -> dict:
         "wallet_id": bid.wallet_id,
         "max_price": bid.max_price,
         "accept_seq": bid.accept_seq,
+        "accept_second": bid.accept_second.isoformat() if bid.accept_second else None,
         "status": bid.status,
         "frozen_amount": bid.frozen_amount,
         "version": bid.version,
         "filled_price": bid.filled_price,
         "filled_at": bid.filled_at.isoformat() if bid.filled_at else None,
+    }
+
+
+def _extension_dict(ext: DeadlineExtension, item: AuctionItem) -> dict:
+    return {
+        "id": ext.id,
+        "bid_id": ext.bid_id,
+        "trigger": ext.trigger,
+        "accept_second": ext.accept_second.isoformat(),
+        "accept_rel_second": _rel_second(item, ext.accept_second),
+        "from_deadline": ext.from_deadline.isoformat(),
+        "to_deadline": ext.to_deadline.isoformat(),
+        "from_rel_second": _rel_second(item, ext.from_deadline),
+        "to_rel_second": _rel_second(item, ext.to_deadline),
+        "public_price_before": ext.public_price_before,
+        "public_price_after": ext.public_price_after,
+        "old_generation": ext.old_generation,
+        "new_generation": ext.new_generation,
+        "reason": ext.reason,
     }
 
 
@@ -559,6 +870,7 @@ def item_dict(db: Session, item: AuctionItem, viewer_wallet_id: int | None) -> d
                 "wallet_id": b.wallet_id,
                 "wallet_name": db.get(Wallet, b.wallet_id).name,
                 "accept_seq": b.accept_seq,
+                "accept_second": b.accept_second.isoformat() if b.accept_second else None,
                 "status": b.status,
                 "is_mine": is_mine,
                 # 隐藏限价：只有委托人本人能看到自己的限价；主持人也看不到他人限价
@@ -573,6 +885,16 @@ def item_dict(db: Session, item: AuctionItem, viewer_wallet_id: int | None) -> d
         winner_wallet_id = winner.wallet_id
         winner_name = db.get(Wallet, winner.wallet_id).name
 
+    extensions = (
+        db.query(DeadlineExtension)
+        .filter(DeadlineExtension.item_id == item.id)
+        .order_by(DeadlineExtension.id)
+        .all()
+    )
+    now_v = clock_svc.now(db)
+    base = item.opened_at or item.original_deadline or item.deadline
+    original_deadline = item.original_deadline or item.deadline
+
     return {
         "id": item.id,
         "title": item.title,
@@ -580,6 +902,15 @@ def item_dict(db: Session, item: AuctionItem, viewer_wallet_id: int | None) -> d
         "start_price": item.start_price,
         "increment": item.increment,
         "deadline": item.deadline.isoformat() if item.deadline else None,
+        "original_deadline": original_deadline.isoformat(),
+        "opened_at": base.isoformat(),
+        "original_deadline_rel_second": _rel_second(item, original_deadline),
+        "deadline_rel_second": _rel_second(item, item.deadline),
+        "now_virtual": now_v.isoformat(),
+        "now_rel_second": _rel_second(item, now_v),
+        "seconds_to_deadline": max(0, int((item.deadline - now_v).total_seconds())),
+        "extension_count": item.extension_count,
+        "schedule_generation": item.schedule_gen,
         "status": item.status,
         "version": item.version,
         "leading_price": lead_price,
@@ -593,6 +924,7 @@ def item_dict(db: Session, item: AuctionItem, viewer_wallet_id: int | None) -> d
         "sale_price": item.sale_price,
         "settled_at": item.settled_at.isoformat() if item.settled_at else None,
         "bids": bid_views,
+        "extensions": [_extension_dict(ext, item) for ext in extensions],
     }
 
 
